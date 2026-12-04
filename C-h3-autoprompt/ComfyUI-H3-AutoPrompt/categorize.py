@@ -135,22 +135,11 @@ class SubjectPlan:
     # True when the panel keeps its speech balloons, which changes how the shot
     # is described: animated artwork with timed lettering rather than live action.
     keep_bubbles: bool = False
-    # Which person in the source video this subject takes over, in plain words
-    # ("the person on the left"). With more than one person on screen the model
-    # has no way to know who to swap unless it's said outright.
-    replaces_person: Optional[str] = None
-    # Which traits carry over from this subject's own references
-    # (face / hair / body / wardrobe). Empty means all of them.
-    replace_keep: dict = field(default_factory=dict)
     replaces_original: bool = False # this subject replaces whoever originally appears
                                      # in the video/scene it's composited into -- explicit
                                      # instead of guessed from the brief (the legacy
                                      # pipeline's approach), since a categorized subject
                                      # doesn't need the brief to state this at all.
-    # {"position": ..., "description": ...} naming the person in the source
-    # footage this subject takes the place of, so the prompt can point at a
-    # specific figure instead of leaving the model to guess.
-    replaces_person: Optional[dict] = None
     swap_video: Optional[str] = None   # "Video 1" -- set when replaces_original came from
                                         # the single character-swap field (see build_plan),
                                         # so the composer knows which video's choreography

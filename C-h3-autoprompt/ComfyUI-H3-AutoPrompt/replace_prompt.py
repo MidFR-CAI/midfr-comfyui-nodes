@@ -1,180 +1,123 @@
 """
 replace_prompt.py -- the prompt for a character replacement.
 
-Replacement is a rigid, narrow job, and the general composer over-serves it:
-it narrates action that doesn't exist, transcribes dialogue that isn't
-changing, and cites the source clip as a structural <Video N> edit. Community
-results that actually land treat the source clip as a SUBJECT -- "the
-environment and motion layout in video1" -- and keep the whole thing terse.
-
-This module renders that shape directly instead of routing through the
-general pipeline.
+The source clip is the guide: it supplies the scene and the whole performance,
+and identity comes only from each Subject's own pictures. Who replaces whom is
+the person's own sentence ("Subject 1 replaces the man on the left"), not marks
+on a frame. This follows the two dedicated character-swap models for H3
+(Viggle-Animate and Henge's body_swap recipe): neither describes the guide
+performer's looks, because whatever the prompt says about the original person
+leaks into the replacement.
 """
 
 from __future__ import annotations
 
-from typing import List, Optional
+import re
+from typing import Dict, List, Optional
 
-# Traits that can carry over from a replacing subject's own references. Order
-# matters: it's the order they're listed in the prompt.
-KEEP_TRAITS = ["face", "hair", "body", "wardrobe"]
-_TRAIT_WORDS = {
-    "face": "facial features",
-    "hair": "hair",
-    "body": "build",
-    "wardrobe": "wardrobe",
-}
+_TAG_RE = re.compile(r"(?<![<\w])(subject|subj|picture|pic|image|img|video|vid|audio|aud)\s*(\d+)(?![\w>])", re.I)
+_TAG_WORD = {"subj": "Subject", "pic": "Picture", "image": "Picture", "img": "Picture",
+             "vid": "Video", "aud": "Audio"}
 
 
-def _kept(keep: dict) -> List[str]:
-    """Which traits transfer. An empty/absent mapping means all of them, so a
-    person who never touched the checkboxes gets the full swap."""
-    if not keep:
-        return list(KEEP_TRAITS)
-    chosen = [t for t in KEEP_TRAITS if keep.get(t)]
-    return chosen or list(KEEP_TRAITS)
+def mapping_text(text: str) -> str:
+    """The person's who-replaces-whom brief, with bare tags bracketed so a
+    typed "Subject 1", "subj 1" and "<Subject 1>" all mean the same thing."""
+    text = " ".join((text or "").split())
+    text = _TAG_RE.sub(lambda m: f"<{_TAG_WORD.get(m.group(1).lower(), m.group(1).capitalize())} "
+                                 f"{m.group(2)}>", text)
+    if text and text[-1] not in ".!?":
+        text += "."
+    return text
 
 
-def _trait_phrase(keep: dict) -> str:
-    words = [_TRAIT_WORDS[t] for t in _kept(keep)]
-    if len(words) == 1:
-        return words[0]
-    return ", ".join(words[:-1]) + " and " + words[-1]
+def default_mapping(slots: List[int], source_tag: str) -> str:
+    """Only one replacement is unambiguous without the person saying who."""
+    if len(slots) == 1:
+        return f"<Subject {slots[0]}> replaces the main performer of <{source_tag}>."
+    return ""
 
 
-def render(plan, source_tag: str, source_desc: str, duration: float,
-            style: str = "cinematic, ultra-realistic",
-            audio_tag: Optional[str] = None,
-            audio_mode: str = "keep",
-            people: Optional[List[dict]] = None,
-            shots: Optional[List[str]] = None) -> str:
+def render(subjects: List[dict], source_tag: str, mapping: str,
+           style: str = "", audio_tag: Optional[str] = None,
+           voices: Optional[Dict[int, str]] = None) -> str:
     """Builds the finished prompt.
 
-    Every person marked in the source frame becomes a <Subject N> of their own,
-    whether they're being replaced or not. That's what lets an unreplaced person
-    survive: they get a fully_preserved line instead of being swept up by a
-    blanket "nothing from the original remains". The clip is ALSO cited as
-    <Video N>, the edit source, since the two roles are different (guide S2.2.3).
-
-    `people` entries: {"slot", "where", "replaced_by", "voice_tag", "keep"}.
+    `subjects`: [{"slot", "sources": ["Picture 1", ...], "description"}], the
+    replacing characters. `mapping`: the who-replaces-whom sentence(s), already
+    passed through mapping_text(). `audio_tag`: the source clip's own track when
+    it is kept. `voices`: {slot: "Audio N"} voice-timbre references.
     """
-    people = people or []
-    swaps = {p["replaced_by"]: p for p in people if p.get("replaced_by")}
-    by_slot = {s.slot: s for s in plan.subjects}
-
+    voices = voices or {}
     defs, ret = [], []
+    for s in subjects:
+        srcs = " and ".join(f"<{t}>" for t in s["sources"]) or "its reference"
+        desc = (s.get("description") or "").strip().rstrip(".")
+        defs.append(f"<Subject {s['slot']}> is {desc + ' shown in ' if desc else 'the character in '}"
+                    f"{srcs}, whose identity, face, hair, skin, body shape, proportions and "
+                    f"clothing define the replacement character.")
+        ret.append(f"<Subject {s['slot']}> (appears in [Shot 1]): attribute_transfer - the "
+                   f"identity, face, hair, body shape and clothing from {srcs} replace the "
+                   f"guide performer it is assigned to; the pose, framing and background of "
+                   f"{srcs} are not carried over.")
+    defs.append(f"<{source_tag}> is the guide video for the target video edit. It provides "
+                f"the scene and the performance: background, environment, lighting, camera, "
+                f"framing, body pose, hand and arm movement, head rotation, gaze direction, "
+                f"lip movement and facial expression, frame by frame.")
+    ret.append(f"<{source_tag}> (edit source): partially_preserved - the camera, framing, cuts, "
+               f"timing, lighting, environment and every performer's motion are kept; only the "
+               f"assigned identities change.")
+    if audio_tag:
+        defs.append(f"<{audio_tag}> is the synchronized audio track of <{source_tag}>.")
+        ret.append(f"<{audio_tag}>: " + ("partially_copy - the wording, timing and ambience are "
+                                         "kept while the replaced speakers are re-voiced."
+                                         if voices else
+                                         "fully_copy - it is reused unchanged as the target "
+                                         "video's audio."))
+    for slot, tag in sorted(voices.items()):
+        defs.append(f"<{tag}> is the voice-timbre reference for <Subject {slot}>.")
+        ret.append(f"<{tag}>: reference - only timbre and delivery are referenced, without "
+                   f"copying the signal.")
 
-    # 1. The replacing subjects, from their own reference pictures.
-    for slot, person in sorted(swaps.items()):
-        sp = by_slot.get(slot)
-        if not sp:
-            continue
-        srcs = ", ".join(f"<{t}>" for t in sp.sources) or "the reference image"
-        desc = (sp.description or "").strip().rstrip(".")
-        defs.append(f"<Subject {slot}> is {desc or 'the replacement subject'}, whose "
-                    f"appearance comes from {srcs}.")
-        ret.append(f"<Subject {slot}> (appears in [Shot 1]): attribute_transfer - only "
-                   f"the subject's defining visual traits, not the pose or setting "
-                   f"shown, are carried into the target video.")
-
-    # 2. Each person already in the clip, replaced or not.
-    for person in people:
-        pslot, where = person["slot"], person.get("where") or "a person in the shot"
-        if person.get("replaced_by"):
-            defs.append(f"<Subject {pslot}> is {where} in <{source_tag}>.")
-            ret.append(f"<Subject {pslot}> (appears in [Shot 1]): partially_preserved - "
-                       f"their position, motion and timing are kept exactly; their "
-                       f"visual identity is replaced.")
-        else:
-            defs.append(f"<Subject {pslot}> is {where} in <{source_tag}>, who is not "
-                        f"replaced.")
-            ret.append(f"<Subject {pslot}> (appears in [Shot 1]): fully_preserved - "
-                       f"reproduced exactly as in the source; appearance, motion and "
-                       f"voice are unchanged.")
-
-    defs.append(f"<{source_tag}> is the source video for the target video edit"
-                + (f": {source_desc.strip().rstrip('.')}." if source_desc else "."))
-    for person in people:
-        if person.get("voice_tag"):
-            defs.append(f"<{person['voice_tag']}> is the voice timbre reference for "
-                        f"<Subject {person['replaced_by'] or person['slot']}>.")
-
-    ret.append(f"<{source_tag}> (edit source): partially_preserved - the camera, "
-               f"framing, cuts, lighting and environment are unchanged; only the "
-               f"replaced identities differ.")
-    for person in people:
-        if person.get("voice_tag"):
-            ret.append(f"<{person['voice_tag']}>: reference - only timbre, rhythm and "
-                       f"delivery are referenced, without copying the original signal.")
-
-    # -- summary --------------------------------------------------------
-    tasks = ["reference generation", "video editing"]
-    if any(p.get("voice_tag") for p in people):
+    tasks = ["video editing", "reference generation"]
+    if audio_tag:
+        tasks.append("audio reuse")
+    if voices:
         tasks.append("audio reference")
-    bits = []
-    for slot, person in sorted(swaps.items()):
-        bits.append(f"Subject {slot} replaces Subject {person['slot']}")
-    for person in people:
-        if not person.get("replaced_by"):
-            bits.append(f"Subject {person['slot']} is preserved unchanged")
-    summary = (f"[{' + '.join(tasks)}] The target video is an edited version of "
-               f"<{source_tag}>: " + "; ".join(bits) + ".")
+    summary = (f"[{' + '.join(tasks)}] The target video is an edited version of <{source_tag}>. "
+               f"{mapping} The scene, camera and the complete motion and performance of the "
+               f"guide video are kept.")
 
-    # -- body -----------------------------------------------------------
-    # The guide is explicit: detailed_description must establish composition,
-    # appearance and position, environment and lighting, actions and state
-    # changes, and camera movement -- and "avoid reducing the description to a
-    # plot summary or a list of reference relationships". The earlier version
-    # here WAS a list of reference relationships, which left the model with no
-    # described scene to render and is very likely why it fell back to showing
-    # reference stills. The VLM's description of the source footage now carries
-    # the body, with the replacements woven into it.
-    body = [f"The target video is an edited version of <{source_tag}> in a "
-            f"{style.lower()} style, identical to the source in every respect "
-            f"except the identities noted below."]
-    for i, shot_text in enumerate(shots or [], start=1):
-        head = "[Shot 1]" if i == 1 else f"[Shot {i}]"
-        body.append(f"{head} {shot_text.strip()}")
-    if not shots:
-        body.append(f"[Shot 1] The shot plays exactly as in <{source_tag}>.")
+    names = [f"<Subject {s['slot']}>" for s in subjects]
+    who = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    body = []
+    if style:
+        body.append(f"The target video keeps the {style.strip().rstrip('.').lower()} look of "
+                    f"<{source_tag}>.")
+    body.append(f"[Shot 1] {mapping} {who} {'takes' if len(names) == 1 else 'each take'} the "
+                f"exact place of the guide performer {'it replaces' if len(names) == 1 else 'they replace'} "
+                f"and {'moves' if len(names) == 1 else 'move'} with the same timing, body pose, "
+                f"gestures, head motion, gaze, speech and facial expressions, following that "
+                f"performer through position changes, occlusion and cuts, while keeping "
+                f"the complete identity from {'its' if len(names) == 1 else 'their own'} "
+                f"reference: facial structure, hair, skin, body shape and clothing stay stable "
+                f"in every frame. A back view stays a back view, and only the reference "
+                f"features visible from that angle are shown. Anyone in <{source_tag}> who is "
+                f"not named here stays exactly as they are. The background, lighting, colors, "
+                f"framing and camera of <{source_tag}> are preserved, and no one who is not in "
+                f"the guide is added. Prevent identity drift, clothing changes, texture "
+                f"crawling and flicker.")
 
-    # Replacement statements come after the scene is described, so they modify a
-    # scene that exists rather than standing in for one.
-    for slot, person in sorted(swaps.items()):
-        sp = by_slot.get(slot)
-        traits = _trait_phrase(person.get("keep") or getattr(sp, "replace_keep", {}))
-        body.append(f"Throughout, <Subject {person['slot']}> is replaced by "
-                    f"<Subject {slot}>, which supplies only {traits}. "
-                    f"<Subject {slot}> holds <Subject {person['slot']}>'s exact "
-                    f"position, pose, gesture and expression in every frame; the "
-                    f"performance, timing and blocking are unchanged.")
-    kept = [p for p in people if not p.get("replaced_by")]
-    if kept:
-        names = " and ".join(f"<Subject {p['slot']}>" for p in kept)
-        body.append(f"{names} {'are' if len(kept) > 1 else 'is'} unchanged from "
-                    f"<{source_tag}> in appearance, motion and voice.")
-    body.append(f"The camera, framing, cuts, lighting, shadows and environment of "
-                f"<{source_tag}> are preserved exactly, and the clip runs as one "
-                f"continuous take from its first frame to its last with no still "
-                f"image, intro, outro or added cut.")
-
-    # -- sound ----------------------------------------------------------
-    voiced = [p for p in people if p.get("voice_tag")]
-    if voiced:
-        parts = [f"every line spoken by <Subject {p['replaced_by'] or p['slot']}> is "
-                 f"re-dubbed in the voice timbre of <{p['voice_tag']}>" for p in voiced]
-        sound = (f"The wording, timing and lip sync of <{source_tag}> are kept "
-                 f"exactly; " + "; ".join(parts) + ".")
-        if len(voiced) < len(people):
-            sound += " All other speech is retained unchanged."
-    elif audio_mode == "keep":
-        sound = (f"The original audio of <{source_tag}> is retained unchanged, "
-                 f"including all spoken dialogue, in sync with the performance.")
+    if voices:
+        parts = [f"every line spoken by <Subject {slot}> is re-voiced in the timbre of <{tag}>"
+                 for slot, tag in sorted(voices.items())]
+        sound = (f"The wording, timing and lip sync of <{source_tag}> are kept; "
+                 + "; ".join(parts) + ".")
+    elif audio_tag:
+        sound = f"<{audio_tag}>, the original audio of <{source_tag}>, plays unchanged."
     else:
-        sound = f"Ambience and incidental sound follow <{source_tag}>."
-
-    music = (f"Any music present in <{source_tag}> is matched exactly."
-             if audio_mode != "off" else "N/A")
+        sound = f"Ambience and incidental sound follow the action of <{source_tag}>."
+    music = f"Any music in <{source_tag}> is kept." if audio_tag else "N/A"
 
     return (
         "subject_definitions:\n" + "\n".join(defs)

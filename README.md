@@ -6,7 +6,7 @@ Three small packs of custom [ComfyUI](https://github.com/comfyanonymous/ComfyUI)
 |---|---|---|
 | **A** | [Toolbox](A-toolbox) | 12 across 8 tools |
 | **B** | [Image Tagging](B-image-tagging) | 4 |
-| **C** | [H3 AutoPrompt](C-h3-autoprompt) | 3 |
+| **C** | [H3 AutoPrompt](C-h3-autoprompt) | 4 |
 
 ## Pack A: Toolbox
 | Tool | Nodes | Does |
@@ -33,7 +33,8 @@ Writes MiniMax H3's strict structured video prompt from your reference media plu
 | Node | Does |
 |---|---|
 | **H3 AutoPrompt: Structured Media Loader** | Panel for loading and tagging pictures, video and audio references per shot. |
-| **H3 AutoPrompt: All-in-One** | Local VLM + Whisper turn the references into a format-valid H3 prompt, with a self-check report. |
+| **H3 AutoPrompt: Prompt Writer** | Your shot text plus a legend of the references, optionally run through the Ref2VA prompt rewriter. |
+| **H3 AutoPrompt: Motion Guide (Time-to-Move)** | Makes the sampler follow the Motion tab's dragged path. |
 | **H3 AutoPrompt: Reference Splitter** | Splits the bundled references into individual picture / video / audio outputs. |
 
 ## Install

@@ -1,5 +1,5 @@
 """
-web_api.py -- server routes for the comic tab.
+web_api.py -- server routes for the comic and Video Style tabs.
 
 Panel detection, bubble OCR and chunking all live in Python (OpenCV +
 Tesseract), so the browser needs somewhere to send a page and get structure
@@ -87,57 +87,6 @@ def _aspect_label(ratio):
     return rz.describe(ratio) if ratio else "unknown"
 
 
-def _replace_frame(payload: dict) -> dict:
-    """Pulls the first frame out of a source video so the user can point at the
-    person being replaced.
-
-    Written into ComfyUI's temp directory and returned as a viewable name, since
-    the browser can't decode an arbitrary video container reliably. Face
-    detection is included as a HINT only -- it finds nothing on drawn/animated
-    footage, so the UI must work without it.
-    """
-    from . import comic as cmc
-    from .structured_loader import resolve_media_path
-    import cv2, os, time
-
-    path = resolve_media_path(payload.get("file") or "")
-    at = float(payload.get("at") or 0.0)
-    cap = cv2.VideoCapture(path)
-    if not cap.isOpened():
-        return {"error": f"could not open video: {path}"}
-    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-    if at > 0:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(at * fps))
-    ok, frame = cap.read()
-    total = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
-    cap.release()
-    if not ok or frame is None:
-        return {"error": "could not read a frame from that video"}
-
-    try:
-        import folder_paths
-        outdir = folder_paths.get_temp_directory()
-    except Exception:
-        outdir = os.path.join(os.path.dirname(path), "_h3_frames")
-    os.makedirs(outdir, exist_ok=True)
-    name = f"h3_replace_{int(time.time() * 1000)}.png"
-    cv2.imwrite(os.path.join(outdir, name), frame)
-
-    faces = []
-    try:
-        faces = cmc.detect_people(os.path.join(outdir, name))
-    except Exception:
-        faces = []
-
-    h, w = frame.shape[:2]
-    return {"frame": f"{name} [temp]", "w": int(w), "h": int(h),
-             "duration": round(total / fps, 2) if fps else None,
-             "faces": faces,
-             "hint": ("Face detection found nothing -- normal for animated or "
-                      "stylised footage. Click the frame to mark each person "
-                      "instead.") if not faces else ""}
-
-
 def _ocr_box(payload: dict) -> dict:
     """OCRs one hand-drawn box on the page.
 
@@ -210,10 +159,27 @@ if PromptServer is not None and web is not None:     # pragma: no cover
             return web.json_response({"error": f"{type(exc).__name__}: {exc}"},
                                       status=500)
 
-    @routes.post("/h3_autoprompt/replace/frame")
-    async def replace_frame(request):
+    @routes.post("/h3_autoprompt/writer/catalog")
+    async def writer_catalog(request):
+        from .prompt_writer import catalog
         try:
-            return web.json_response(_replace_frame(await request.json()))
+            return web.json_response(catalog((await request.json()).get("state") or {}))
+        except Exception as exc:
+            traceback.print_exc()
+            return web.json_response({"error": f"{type(exc).__name__}: {exc}"},
+                                      status=500)
+
+    @routes.post("/h3_autoprompt/style/study")
+    async def style_study(request):
+        from . import video_style as vs
+        from .structured_loader import resolve_media_path
+        import os
+        try:
+            src = (await request.json()).get("file") or ""
+            st = dict(vs.study(resolve_media_path(src)), file=src)
+            return web.json_response({"study": st, "phrases": vs.phrases(st),
+                                      "sheet": f"{os.path.basename(st['sheet'])} [temp]"
+                                               if st.get("sheet") else None})
         except Exception as exc:
             traceback.print_exc()
             return web.json_response({"error": f"{type(exc).__name__}: {exc}"},

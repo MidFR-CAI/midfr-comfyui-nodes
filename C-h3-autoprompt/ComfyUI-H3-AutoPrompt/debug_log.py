@@ -2,7 +2,7 @@
 debug_log.py -- opt-in tracing of the whole prompt-building pipeline, printed
 straight to the ComfyUI console window.
 
-Turned on with the All-in-One node's "debug" toggle. Off by default and cheap
+Turned on by calling set_enabled(True). Off by default and cheap
 when off: every call site goes through `on()` first, so nothing is formatted
 unless tracing is actually enabled.
 

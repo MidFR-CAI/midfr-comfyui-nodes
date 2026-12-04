@@ -65,6 +65,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from . import debug_log as dbg
+from . import motion as mt
 from .categorize import (
     AnchorPlan, AudioPlan, CategorizationPlan, SubjectPlan, VideoStructurePlan,
 )
@@ -145,11 +146,25 @@ class ShotMediaContext:
     sounds: List[str] = field(default_factory=list)
     subject_slots: List[int] = field(default_factory=list)
     brief_text: str = ""
+    # Motion mode, once there is a path: (guide frames, hold mask, how the subject
+    # moves). The first two go to Time-to-Move through the media bundle; the last
+    # is added to the shot after it is written, so no model can reword or drop it.
+    motion: Optional[tuple] = None
     # True when the person wrote the description themselves, in which case the
     # VLM must format it rather than reinterpret it.
     user_authored: bool = False
     duration: Optional[float] = None    # "complete" video was used -- guide's own
                                      # video-editing/character-swap treatment applies
+
+
+def comic_on(state: dict) -> bool:
+    """A page in the Comic tab puts the loader in Comic mode."""
+    return bool(((state.get("comic") or {}).get("page") or {}).get("file"))
+
+
+def replace_on(state: dict) -> bool:
+    """A guide video in the Replace tab puts the loader in Replace mode."""
+    return bool(((state.get("replace") or {}).get("video") or {}).get("file"))
 
 
 def _count_media(state: dict) -> Tuple[int, int, int]:
@@ -173,19 +188,20 @@ def _count_media(state: dict) -> Tuple[int, int, int]:
     bump(state.get("storyboard"), "picture")
     # Replace mode's source clip is a real video reference (plus its audio), but
     # it lives outside state["shots"], so the shot loop below never sees it.
+    if (state.get("style") or {}).get("cite") and ((state.get("style") or {}).get("video") or {}).get("file"):
+        vids += 1
+    if mt.enabled(state.get("motion")):
+        pics += 1
+        state = dict(state, shots=[])      # Motion mode owns the shots
     _rep = state.get("replace") or {}
-    if _rep.get("enabled") and (_rep.get("video") or {}).get("file"):
+    if replace_on(state):
         vids += 1
         if _rep.get("keep_audio", True):
             auds += 1
-        # Each per-person voice reference costs an audio slot too.
-        for _pp in (_rep.get("people") or []):
-            if (_pp.get("voice") or {}).get("file"):
-                auds += 1
     # Comic mode: the active chunk's panels are the images. The page itself isn't
     # a reference -- it's only the source the panels are cropped out of.
     comic_state = state.get("comic") or {}
-    if comic_state.get("enabled"):
+    if comic_on(state):
         chunks = comic_state.get("chunks") or []
         idx = int(comic_state.get("chunk_index") or 0)
         if 0 <= idx < len(chunks):
@@ -229,6 +245,12 @@ H3_MAX_DURATION = 15.0      # H3 generates 5-15s clips
 H3_MIN_DURATION = 5.0
 
 
+def frames_for(seconds: float) -> int:
+    """Seconds at H3's fixed 24 fps, rounded up onto its 17k + 5 frame grid."""
+    n = max(5, round(seconds * 24))
+    return n + (5 - n % 17) % 17
+
+
 def resolve_duration(state: dict) -> float:
     """The duration this loader hands to the prompt builder.
 
@@ -238,7 +260,7 @@ def resolve_duration(state: dict) -> float:
     dialogue actually takes to say, not by a number typed in advance.
     """
     comic = state.get("comic") or {}
-    if comic.get("enabled"):
+    if comic_on(state):
         d = comic_chunk_duration(comic)
         if d:
             return max(H3_MIN_DURATION, min(H3_MAX_DURATION, d))
@@ -324,13 +346,18 @@ def resolve_aspect(state: dict, media_io_module=None) -> Tuple[Optional[float], 
             return None
 
     rep = state.get("replace") or {}
-    if rep.get("enabled"):
+    if replace_on(state):
         r = _vid_ratio(rep.get("video"))
         if r:
             return r, "the source video being edited"
 
+    if mt.enabled(state.get("motion")):
+        r = _img_ratio(state["motion"]["image"])
+        if r:
+            return r, "the Motion tab's photo"
+
     comic = state.get("comic") or {}
-    if comic.get("enabled"):
+    if comic_on(state):
         panels = comic.get("panels") or []
         chunks = comic.get("chunks") or []
         idx = int(comic.get("chunk_index") or 0)
@@ -368,13 +395,16 @@ def resolve_dimensions(state: dict) -> Tuple[int, int, str]:
 
 
 def validate_modes(state: dict) -> Optional[str]:
-    """Comic and Replace both replace the Shot tab, so only one can be active.
-    Guarded here as well as in the UI because a workflow saved before the check
-    existed can still have both set."""
-    if (state.get("comic") or {}).get("enabled") and \
-            (state.get("replace") or {}).get("enabled"):
-        return ("Comic mode and Replace mode are both on. They each build the shots, "
-                "so turn one off in the loader.")
+    """Comic, Replace and Motion each take over the Shot tab, so only one can be
+    active. Guarded here as well as in the UI because a workflow saved before the
+    check existed can still have more than one set."""
+    on = [name for name, flag in (
+        ("Comic", comic_on(state)),
+        ("Replace", replace_on(state)),
+        ("Motion", mt.enabled(state.get("motion")))) if flag]
+    if len(on) > 1:
+        return (f"{' and '.join(on)} modes are on together. Each builds the shots itself, so keep "
+                f"one: remove the others' photo, page or guide video in the loader.")
     return None
 
 
@@ -390,6 +420,16 @@ def validate_caps(state: dict) -> Optional[str]:
     if auds > MAX_AUDIO:
         return f"{auds} audio files loaded across Subject/Shot/Audio; H3 accepts {MAX_AUDIO}."
     return None
+
+
+def media_bundle(tensor_index: dict, contexts: list) -> dict:
+    """What the prompt nodes hand the video subgraph: every reference by tag, plus
+    the Time-to-Move guide and hold mask when the Motion tab has a path."""
+    media = {"tensor_index": tensor_index}
+    motion = next((c.motion for c in contexts if c.motion), None)
+    if motion:
+        media["motion"] = {"guide": motion[0], "held": motion[1]}
+    return media
 
 
 def _resize_image_tensor(t, max_side):
@@ -442,28 +482,6 @@ def _trim_audio(audio: dict, trim) -> dict:
         return audio
 
 
-def _trim_video_frames(t, trim, duration):
-    """Keeps only the sampled frames that fall inside the trim window. Frames are
-    sampled evenly across the clip, so a window maps cleanly onto an index range
-    without re-decoding. Falls back to the untrimmed tensor if the window would
-    leave nothing."""
-    if t is None or not trim or not duration:
-        return t
-    try:
-        start = float(trim.get("start") or 0.0)
-        end = trim.get("end")
-        end = float(end) if end not in (None, "") else float(duration)
-        if start <= 0 and end >= duration:
-            return t
-        n = int(t.shape[0])
-        a = max(0, min(n - 1, int(round(start / duration * n))))
-        b = max(a + 1, min(n, int(round(end / duration * n))))
-        return t[a:b].contiguous()
-    except Exception as exc:
-        dbg.line(f"video trim skipped ({exc})")
-        return t
-
-
 class _TagAllocator:
     """Assigns Picture N / Video N / Audio N tags in a stable order (subjects
     first, then shots, then the global audio section) and loads each item's
@@ -497,8 +515,9 @@ class _TagAllocator:
         tag = f"Picture {self.p}"
         self.tensor_index[tag] = _resize_image_tensor(tensor, self._max_side)
         self.item_by_tag[tag] = {"name": label}
-        dbg.bullet(f"{tag}  <-  {label}  (comic panel, bubbles inpainted)")
+        dbg.bullet(f"{tag}  <-  {label}  (made in the loader)")
         return tag
+
 
     def picture(self, item: Optional[dict]) -> Optional[str]:
         if not item or not item.get("file"):
@@ -518,14 +537,10 @@ class _TagAllocator:
         self.v += 1
         tag = f"Video {self.v}"
         real = resolve_media_path(item["file"])
-        _frames = self._m.load_video_frames(real)
-        _dur = (item or {}).get("duration")
-        if not _dur:
-            try:
-                _dur = self._m.video_duration(real)
-            except Exception:
-                _dur = None
-        _frames = _trim_video_frames(_frames, (item or {}).get("trim"), _dur)
+        trim = (item or {}).get("trim") or {}
+        end = trim.get("end")
+        _frames = self._m.load_video_24fps(real, float(trim.get("start") or 0.0),
+                                           float(end) if end not in (None, "") else None)
         self.tensor_index[tag] = _resize_image_tensor(_frames, self._side_for(item))
         self.item_by_tag[tag] = item
         dbg.bullet(f"{tag}  <-  {item.get('name') or item.get('file')}   [{real}]")
@@ -914,50 +929,18 @@ def build_plan_from_structured(state: dict, media_io_module) -> Tuple[
         _osp.outfit_scope = _o_label
         subjects.append(_osp)
 
-    # -- Replace mode: a source video with an explicit person mapping -------
-    # Its own tab rather than a Shot field, because a character-only edit is a
-    # different job from composing shots: the shot structure comes entirely from
-    # the source, and the only real decision is who replaces whom.
+    # -- Replace mode: a guide video; who replaces whom is the brief's job --
+    # Its own tab rather than a Shot field: the shot structure comes entirely
+    # from the source, so the only real decision is said in words, in the brief.
     rep = state.get("replace") or {}
-    if rep.get("enabled") and (rep.get("video") or {}).get("file"):
+    if replace_on(state):
         state = dict(state)
         state["shots"] = [{
             "complete": dict(rep["video"], keep_audio=rep.get("keep_audio", True)),
         }]
-        # Only markers with a Subject assigned mean anything; an unassigned one is
-        # a click the user hasn't finished, not a replacement.
-        rep_keep = rep.get("keep") or {}
-        _replace_map = []
-        for _p in (rep.get("people") or []):
-            if not _p.get("subject"):
-                continue
-            _where = str(_p.get("where") or _p.get("label") or "").strip()
-            if not _where and _p.get("fx") is not None:
-                # Fall back to the marker's own position if it was never described.
-                _fx = float(_p["fx"])
-                _where = ("the person on the left" if _fx < 0.38 else
-                          "the person on the right" if _fx > 0.62 else
-                          "the person in the centre")
-            _replace_map.append((int(_p["subject"]), _where,
-                                  _p.get("keep") or rep_keep or {}))
-            # Per-person voice reference: the replacing subject can speak in a
-            # timbre of its own rather than everyone sharing one global setting.
-            _voice = _p.get("voice")
-            if (not (_voice or {}).get("file")) and _p.get("use_subject_voice"):
-                # Reuse the Vocal Reference already set on that Subject rather
-                # than making the person load the same file a second time.
-                _sub = (state.get("subjects") or [])
-                _idx = int(_p["subject"]) - 1
-                if 0 <= _idx < len(_sub):
-                    _voice = (_sub[_idx] or {}).get("vocal_ref")
-            if _voice and _voice.get("file"):
-                _v_tag = alloc.audio(_voice)
-                if _v_tag:
-                    audio.append(AudioPlan(tag=_v_tag, role="voice_timbre",
-                                            subject_slot=int(_p["subject"]),
-                                            retention="reference"))
-    else:
-        _replace_map = []
+
+    if mt.enabled(state.get("motion")):
+        state = dict(state, shots=[])      # Motion mode owns Shot 1; the Shot tab is inert
 
     # -- Comic mode: panels become shots ----------------------------------
     # Replaces the Shots tab entirely. Each panel of the ACTIVE CHUNK becomes one
@@ -966,7 +949,7 @@ def build_plan_from_structured(state: dict, media_io_module) -> Tuple[
     # panels routinely exceed H3's 15s/9-image envelope, which is why only one
     # chunk is emitted per run.
     comic_cfg = state.get("comic") or {}
-    if comic_cfg.get("enabled") and comic_cfg.get("page", {}).get("file"):
+    if comic_on(state):
         for ctx in _comic_shot_contexts(comic_cfg, alloc, notes,
                                           subjects, _next_slot, audio):
             shot_contexts.append(ctx)
@@ -983,33 +966,14 @@ def build_plan_from_structured(state: dict, media_io_module) -> Tuple[
             # same treatment as the composer's existing character-swap feature).
             tag = alloc.video(complete)
             if tag:
-                # Work out the mapping FIRST: it decides whether this is a
-                # character swap, and that has to be known before the structure
-                # plan is built rather than patched on afterwards.
-                replace_map = complete.get("replace_map") or []
-                mapped_any = False
-                for m in replace_map:
-                    slot = m.get("subject")
-                    if not slot:
-                        continue
-                    sp_t = subject(int(slot))
-                    sp_t.replaces_original = True
-                    sp_t.swap_video = tag
-                    sp_t.replaces_person = {
-                        "position": m.get("position") or "",
-                        "description": m.get("description") or "",
-                    }
-                    mapped_any = True
-                # No explicit mapping and exactly one subject: unambiguous, so
-                # treat it as that subject's swap. With several subjects and no
-                # mapping there is nothing to infer, and guessing is what made
-                # replacement silently do the wrong thing.
-                if not mapped_any and len(subjects) == 1:
+                # Who replaces whom is said in the brief; only a lone subject is
+                # unambiguous enough to link here.
+                if len(subjects) == 1:
                     subjects[0].replaces_original = True
                     subjects[0].swap_video = tag
                 video_structures.append(VideoStructurePlan(
                     tag=tag, role="editing", retention="fully_preserved",
-                    is_character_swap=mapped_any))
+                    is_character_swap=True))
                 ctx.is_replacement = True
                 # Guide S2.3: "When editing a source video, use audio reuse as well
                 # if its original audio remains audible." Kept as dialogue so the
@@ -1140,6 +1104,27 @@ def build_plan_from_structured(state: dict, media_io_module) -> Tuple[
         if tag:
             music_citations.append((tag, "fully_copy"))
 
+    # -- Video Style (spans shots): learned look, optionally the clip itself ----
+    style_cfg = state.get("style") or {}
+    if style_cfg.get("cite"):
+        st_tag = alloc.video(style_cfg.get("video"))
+        if st_tag:
+            video_structures.append(VideoStructurePlan(
+                tag=st_tag, role="camera_reference", retention="weak_reference"))
+            notes.append((st_tag, "Style reference clip: only its camera movement, framing "
+                                   "rhythm and pacing are followed. None of its people, "
+                                   "places, objects or story appear in the target video."))
+
+    # -- Motion: the photo is Shot 1's first frame; its dragged cut-out guides Time-to-Move --
+    mo = state.get("motion") or {}
+    if mt.enabled(mo):
+        width, height, _why = resolve_dimensions(state)
+        first, guide = mt.build(mo, resolve_media_path(mo["image"]["file"]),
+                                frames_for(resolve_duration(state)), width, height)
+        mp_tag = alloc.register_picture(first, "Motion tab photo")
+        anchors.append(AnchorPlan(tag=mp_tag, role="first_frame", shots=[1]))
+        shot_contexts.append(ShotMediaContext(index=1, motion=guide))
+
     dbg.section("PLAN")
     for _sp in subjects:
         _role = ("scene/prop reference for [Shot %d]" % _sp.ref_for_shot
@@ -1170,16 +1155,6 @@ def build_plan_from_structured(state: dict, media_io_module) -> Tuple[
         dbg.section("NOTES SENT TO VLM")
         for _t, _n in notes:
             dbg.bullet(f"{_t}: {_n}")
-
-    # Name who each subject replaces, and which traits carry over from its own
-    # references, so a multi-person swap isn't ambiguous.
-    for _slot, _where, _keep in _replace_map:
-        _sp = next((x for x in subjects if x.slot == _slot), None)
-        if _sp is None:
-            continue
-        if _where:
-            _sp.replaces_person = _where
-        _sp.replace_keep = _keep or {}
 
     plan = CategorizationPlan(
         subjects=subjects, anchors=anchors, video_structures=video_structures,

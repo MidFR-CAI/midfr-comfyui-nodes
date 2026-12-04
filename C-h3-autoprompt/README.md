@@ -5,11 +5,10 @@ Builds [MiniMax H3](https://www.minimax.io)'s strict structured video prompt fro
 | Node | Does |
 |---|---|
 | **H3 AutoPrompt: Structured Media Loader** | Load references and tag each one (subject, frame anchor, motion reference, dialogue, voice timbre, ambience...) in an in-graph panel. |
-| **H3 AutoPrompt: All-in-One** | Composes the final prompt. A local VLM writes the content, Whisper transcribes dialogue, and plain Python builds the format. Returns `prompt` + media, with a validation report against H3's own output checklist. |
+| **H3 AutoPrompt: Prompt Writer** | Write the prompt yourself. Typing `subj`, `pic`/`img`, `vid`, `aud` or `<` in a shot box autocompletes the connected loader's tags (`<Subject 1>`, `<Picture 2>`...), with thumbnails for images. Outputs a plain-sentence legend of what each reference is for plus your shots and dialogue. Comic and Replace modes build their text from the loader. Can run the Ref2VA prompt rewriter itself (text in `[brackets]` is kept word for word), or feed H3 directly; `media` goes to the Reference Splitter. |
 | **H3 AutoPrompt: Reference Splitter** | Splits the bundled references into `picture_N` / `video_N` / `audio_N` outputs for native H3 nodes. |
+| **H3 AutoPrompt: Motion Guide (Time-to-Move)** | Goes on the model line; when the loader's Motion tab has a dragged path, the sampler follows it. Does nothing otherwise. |
 
-Why it's reliable: the model only decides *what* appears; `grammar.py` guarantees *format* (timestamps, speaker IDs, section order). See [`docs/design-notes.md`](ComfyUI-H3-AutoPrompt/docs/design-notes.md).
-
-**Requirements:** see `requirements.txt` (core: `torch`, `Pillow`, `numpy`; plus `av` or `ffmpeg`, `faster-whisper`, and either `llama-cpp-python` (GGUF VLM) or `transformers`). Optional: `pyannote.audio` (speaker diarization), `opencv-python` + `pytesseract` + `onnxruntime` (comic mode). Standalone: needs no other node pack, and its outputs feed ComfyUI's built-in MiniMax H3 nodes.
+**Requirements:** see `requirements.txt` (core: `torch`, `Pillow`, `numpy`; plus `av` or `ffmpeg`). Optional: `opencv-python` (Video Style and Comic tabs), `pytesseract` + `onnxruntime` (comic mode). Standalone: needs no other node pack, and its outputs feed ComfyUI's built-in MiniMax H3 nodes.
 
 Install: copy `ComfyUI-H3-AutoPrompt` into `ComfyUI/custom_nodes`, `pip install -r requirements.txt`.

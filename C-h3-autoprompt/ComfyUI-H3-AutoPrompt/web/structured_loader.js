@@ -1,5 +1,17 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import { motionSection, motionEnabled } from "./motion_editor.js";
+
+/* Comic, Replace and Motion each build the shots themselves, so only one can be
+ * on: the name of the one that is, or null. A mode is on while its page, guide
+ * video or photo is loaded; there is no separate switch. */
+function shotMode(state) {
+  return state.comic?.page?.file ? "Comic" : state.replace?.video?.file ? "Replace"
+    : motionEnabled(state.motion) ? "Motion" : null;
+}
+const MODE_TAB = { shots: null, motion: "Motion", comic: "Comic", replace: "Replace" };
+/* A mode's tab is off while a different mode is on; the Shot tab while any is. */
+const tabOff = (state, t) => t in MODE_TAB && !!shotMode(state) && MODE_TAB[t] !== shotMode(state);
 
 /* H3 Structured Media Loader panel -- embedded DIRECTLY on the node's
  * canvas body via addDOMWidget, matching how the original pack's own
@@ -145,11 +157,6 @@ const CSS = `
 .h3s-edright{flex:1;min-width:280px;max-height:100%;overflow:auto;}
 .h3s-mode{display:flex;gap:6px;align-items:center;margin:6px 0;flex-wrap:wrap;}
 .h3s-mode .on{background:#1f4f7d;border-color:#3d7fbf;color:#dbeafe;}
-.h3s-frame{position:relative;display:inline-block;max-width:100%;cursor:crosshair;}
-.h3s-frame img{max-width:100%;display:block;border-radius:6px;border:1px solid #333a45;}
-.h3s-mark{position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;
-  background:#1f4f7dcc;border:2px solid #7fb2e5;color:#fff;font-size:11px;font-weight:700;
-  display:flex;align-items:center;justify-content:center;pointer-events:none;}
 .h3s-prow{display:flex;gap:6px;align-items:center;margin-bottom:5px;background:#1d212a;
   border:1px solid #2a2f3a;border-radius:6px;padding:5px;}
 .h3s-prow .num{width:20px;height:20px;border-radius:50%;background:#1f4f7d;color:#fff;
@@ -233,12 +240,14 @@ function countMedia(state) {
   bump(state.storyboard, "picture");
   // In comic mode the panels of the ACTIVE CHUNK become the images, not the page
   // itself -- the page is only the source they're cropped from.
-  if (state.replace?.enabled && state.replace.video) {
+  if (state.style?.cite && state.style.video) v += 1;
+  const inMotion = motionEnabled(state.motion);
+  if (inMotion) p += 1;
+  if (state.replace?.video?.file) {
     v += 1;
     if (state.replace.keep_audio !== false) a += 1;
-    for (const pp of state.replace.people || []) if (pp.voice) a += 1;
   }
-  if (state.comic?.enabled) {
+  if (state.comic?.page?.file) {
     const ch = (state.comic.chunks || [])[state.comic.chunk_index || 0];
     p += ch ? ch.length : (state.comic.panels || []).length;
   }
@@ -248,7 +257,7 @@ function countMedia(state) {
     for (const r of s.outfit_refs || []) bump(r, "picture");
     bump(s.vocal_ref, "audio");
   }
-  for (const sh of state.shots || []) {
+  for (const sh of inMotion ? [] : state.shots || []) {
     bump(sh.complete, "video"); bump(sh.continue_from, "video");
     if (sh.continue_from?.continue_audio) bump({ kind: "audio" }, "audio");
     bump(sh.first_frame, "picture"); bump(sh.last_frame, "picture");
@@ -654,186 +663,127 @@ function panelThumb(pageFile, page, p) {
 
 /* ---- Replace tab ------------------------------------------------------ */
 
-/* A character-only edit is its own job, not a Shot field: the shot structure
- * comes entirely from the source clip, and the only real decision is who
- * replaces whom. Marking is manual because face detection finds nothing on
- * animated or stylised footage -- it's offered as a hint, never relied on. */
+/* A character-only edit is its own job, not a Shot field: the guide clip
+ * supplies the scene, camera and every performer's motion, and identity comes
+ * from the Subject tab. Who replaces whom is said in words in the prompt
+ * node's brief, so nothing here needs marking. A Subject's Vocal Reference
+ * re-voices that character's lines. */
 function replaceSection(state, commit, rerender) {
   state.replace = state.replace || {};
   const r = state.replace;
-  r.people = r.people || [];
   const wrap = el("div", {});
-  const status = el("div", { class: "h3s-cnote" });
 
-  function whereFor(fx) {
-    return fx < 0.38 ? "the person on the left"
-      : fx > 0.62 ? "the person on the right" : "the person in the centre";
-  }
-
-  wrap.append(el("div", { class: "h3s-cbar" },
-    el("label", {},
-      el("input", { type: "checkbox", checked: !!r.enabled,
-        onchange: (e) => {
-          r.enabled = e.target.checked;
-          if (r.enabled && state.comic) state.comic.enabled = false;
-          commit(); rerender();
-        } }),
-      "replace mode"),
-    el("label", { title: "Keep the source clip's audio. Only the performer's "
-                       + "appearance changes, so the words and timing still fit." },
-      el("input", { type: "checkbox", checked: r.keep_audio !== false,
-        onchange: (e) => { r.keep_audio = e.target.checked; commit(); } }),
-      "keep original audio")));
-
-  if (!r.enabled) {
+  if (!r.video?.file) {
     wrap.append(el("div", { class: "h3s-cnote" },
-      "Turn replace mode on to swap the performer in a clip while keeping its "
-      + "camera, motion, timing and environment exactly as they are. It replaces "
-      + "the Shot tab."));
-    return wrap;
+      "Load a guide video to swap performers in it while keeping its camera, motion, "
+      + "timing and environment exactly as they are. Loading one turns Replace mode on; "
+      + "it replaces the Shot tab."));
+  } else {
+    wrap.append(el("div", { class: "h3s-cbar" },
+      el("label", { title: "Keep the source clip's audio. Only the performers' "
+                         + "appearance changes, so the words and timing still fit." },
+        el("input", { type: "checkbox", checked: r.keep_audio !== false,
+          onchange: (e) => { r.keep_audio = e.target.checked; commit(); } }),
+        "keep original audio"),
+      el("span", { style: { flex: "1" } }),
+      el("button", { class: "h3s-btn small", title: "Remove the guide video and leave Replace mode.",
+        onclick: () => { r.video = null; commit(); rerender(); } }, "\u2715 remove video")));
   }
 
   wrap.append(el("div", { class: "h3s-outfitlist" },
-    dropZone({ label: "Source video", accept: "video", value: r.video,
-      onSet: (v) => { r.video = v; r.frame = null; r.people = []; commit(); rerender(); },
-      onRemove: () => { r.video = null; r.frame = null; commit(); rerender(); },
+    dropZone({ label: "Guide video", accept: "video", value: r.video,
+      onSet: (v) => { r.video = v; commit(); rerender(); },
+      onRemove: () => { r.video = null; commit(); rerender(); },
       onEdit: commit })));
 
-  if (!r.video?.file) { wrap.append(status); return wrap; }
-
-  wrap.append(el("button", { class: "h3s-btn primary", onclick: async () => {
-    status.textContent = "Reading first frame\u2026";
-    try {
-      const d = await h3Post("replace/frame", { file: r.video.file });
-      Object.assign(r, { frame: d.frame, frameW: d.w, frameH: d.h,
-                          srcDuration: d.duration, hint: d.hint });
-      // Detected faces are a starting point only -- the user confirms or edits.
-      if ((d.faces || []).length && !r.people.length) {
-        r.people = d.faces.map((f) => ({
-          fx: (f.x + f.w / 2) / d.w, fy: (f.y + f.h / 2) / d.h,
-          where: f.where ? `the person ${f.where}` : "", subject: null,
-        }));
-      }
-      commit(); rerender();
-    } catch (err) { status.textContent = err.message; }
-  } }, r.frame ? "Reload frame" : "Load first frame"), status);
-
-  // Nothing here can watch the source clip, so the person's own account of it is
-  // the only reliable description -- and the guide requires a real scene
-  // description, not a list of reference relationships.
-  wrap.append(el("div", { style: { marginTop: "8px" } },
-    el("div", { style: { fontSize: "10px", fontWeight: "700", color: "#e0a94c" } },
-      "Describe the source video"),
-    el("div", { style: { fontSize: "9px", color: "#8890a0", margin: "2px 0 4px" } },
-      "What happens in the clip: framing, where each person is, the setting and "
-      + "lighting, every action in order, and the camera. This is used almost "
-      + "word-for-word \u2014 the model only formats it and inserts labels."),
-    el("textarea", { value: r.description || "",
-      placeholder: "e.g. A medium tracking shot follows two people along a rainy "
-                 + "pavement. The man on the left gestures as he talks; the woman "
-                 + "on the right laughs and looks away. The camera drifts right...",
-      style: { width: "100%", minHeight: "88px", background: "#12151b",
-               color: "#dde2ea", border: "1px solid #2e3440", borderRadius: "6px",
-               padding: "5px 7px", fontSize: "11px", fontFamily: "inherit",
-               resize: "vertical", boxSizing: "border-box" },
-      onchange: (e) => { r.description = e.target.value; commit(); } }),
-    !((r.description || "").trim())
-      ? el("div", { class: "h3s-cwarn" },
-          "\u26a0 Without a description the model has to guess the clip's contents "
-          + "from a few sampled frames, which is where replacements usually go wrong.")
-      : null));
-
-  if (!r.frame) return wrap;
-
-  if (r.hint) wrap.append(el("div", { class: "h3s-cwarn" }, "\u26a0 " + r.hint));
+  const n = (state.subjects || []).length;
+  wrap.append(el("div", { class: n ? "h3s-cnote" : "h3s-cwarn" }, n
+    ? `Add each replacement character in the Subject tab (${n} so far), then say who `
+      + "replaces whom in the prompt node's brief, e.g. “Subject 1 replaces the man "
+      + "on the left”. With one Subject and no brief, it replaces the main performer."
+    : "⚠ No Subjects yet: add the replacement characters in the Subject tab."));
   wrap.append(el("div", { class: "h3s-cnote" },
-    "Click the frame to mark each person being replaced, then say which Subject "
-    + "takes their place."
-    + (r.srcDuration ? `  Source is ${r.srcDuration}s long.` : "")));
+    "Best references: one full-body picture per character on a plain background. "
+    + "The guide performers are never described, so their looks don't leak into "
+    + "the replacement."));
+  return wrap;
+}
 
-  const frame = el("div", { class: "h3s-frame", onclick: (e) => {
-    const img = e.currentTarget.querySelector("img");
-    const box = img.getBoundingClientRect();
-    const fx = (e.clientX - box.left) / box.width;
-    const fy = (e.clientY - box.top) / box.height;
-    if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return;
-    r.people.push({ fx, fy, where: whereFor(fx), subject: null });
-    commit(); rerender();
-  } }, el("img", { src: viewURL(r.frame) }));
-  r.people.forEach((p, i) => {
-    frame.append(el("div", { class: "h3s-mark",
-      style: { left: `${(p.fx || 0) * 100}%`, top: `${(p.fy || 0) * 100}%` } },
-      String(i + 1)));
-  });
-  wrap.append(frame);
+/* ---- Video Style tab ---------------------------------------------------- */
 
-  r.people.forEach((p, i) => {
-    wrap.append(el("div", { class: "h3s-prow" },
-      el("div", { class: "num" }, String(i + 1)),
-      el("input", { type: "text", value: p.where || "",
-        placeholder: "who this is, in words (e.g. the woman on the left in red)",
-        title: "How the model should identify this person in the frame. Position "
-             + "alone is enough when people are clearly separated.",
-        onchange: (e) => { p.where = e.target.value; commit(); } }),
-      el("span", { style: { fontSize: "9px", color: "#8890a0" } }, "\u2190 Subject"),
-      el("input", { type: "number", min: 1, max: 12, value: p.subject || "",
-        title: "Which Subject replaces this person. Leave blank to keep them "
-             + "exactly as they are in the source.",
-        onchange: (e) => {
-          p.subject = e.target.value ? parseInt(e.target.value, 10) : null;
-          commit();
-        } }),
-      // What actually transfers from that subject's references. All four by
-      // default; unticking some is how you stop, say, the wardrobe coming
-      // across when only the face should.
-      ...(() => {
-        p.keep = p.keep || { face: true, hair: true, body: true, wardrobe: true };
-        return [["face", "face"], ["hair", "hair"], ["body", "build"],
-                ["wardrobe", "fit"]].map(([k, lbl]) =>
-          el("label", { style: { fontSize: "9px", color: "#8890a0", display: "flex",
-                                 alignItems: "center", gap: "2px" },
-              title: `Carry ${k} over from this subject's references.` },
-            el("input", { type: "checkbox", checked: p.keep[k] !== false,
-              onchange: (e) => { p.keep[k] = e.target.checked; commit(); } }), lbl));
-      })(),
-      el("button", { class: "h3s-btn small",
-        onclick: () => { r.people.splice(i, 1); commit(); rerender(); } }, "\u2715")),
-      // Voice per replaced person, so a two-hander doesn't end up with one
-      // timbre on both speakers. Accepts a video too -- its track is extracted.
-      el("div", { style: { display: "flex", alignItems: "center", gap: "6px",
-                           marginTop: "4px", paddingLeft: "26px" } },
-        el("label", { style: { fontSize: "9px", color: "#8890a0", display: "flex",
-                               alignItems: "center", gap: "3px" },
-            title: "Re-dub this person in the Vocal Reference set on their Subject "
-                 + "in the Subject tab. Tick this rather than loading the same "
-                 + "file twice." },
-          el("input", { type: "checkbox", checked: !!p.use_subject_voice,
-            onchange: (e) => { p.use_subject_voice = e.target.checked; commit(); rerender(); } }),
-          "use subject's voice"),
-        el("span", { style: { fontSize: "9px", color: "#8890a0" } }, "or"),
-        el("div", { style: { width: "96px" } },
-          dropZone({ label: "Voice ref", value: p.voice,
-            onSet: (v) => { p.voice = v; commit(); },
-            onRemove: () => { p.voice = null; commit(); },
-            onEdit: commit })),
-        el("span", { style: { fontSize: "9px", color: "#8890a0", flex: "1" } },
-          p.voice ? "this person's lines are re-dubbed in that timbre"
-                  : "optional \u2014 audio or video; leave empty to keep the "
-                    + "original voice")));
-  });
+/* Learns a look from a reference clip (after StyleLoom): grade, palette, light,
+ * camera language and cut pacing, measured from the clip itself. Only the look
+ * transfers; nothing about who or what is in the clip reaches the prompt. */
+function styleSection(state, commit, rerender) {
+  state.style = state.style || {};
+  const st = state.style;
+  st.learn = st.learn || { look: true, camera: true, pacing: true };
+  const wrap = el("div", {});
+  const status = el("div", { class: "h3s-cnote" });
 
-  if (!r.people.length) {
+  wrap.append(el("div", { class: "h3s-cnote" },
+    "Drop a clip whose look you want: its grade, light, camera movement and cut "
+    + "pacing are learned and written into the prompt. Its people, places and story "
+    + "are never copied."));
+  wrap.append(el("div", { class: "h3s-outfitlist" },
+    dropZone({ label: "Style video", accept: "video", value: st.video,
+      onSet: (v) => { st.video = v; st.study = null; st.view = null; commit(); rerender(); },
+      onRemove: () => { st.video = null; st.study = null; st.view = null; commit(); rerender(); },
+      onEdit: commit })));
+  if (!st.video?.file) return wrap;
+
+  const check = (key, label, title) => el("label", { title },
+    el("input", { type: "checkbox", checked: st.learn[key] !== false,
+      onchange: (e) => { st.learn[key] = e.target.checked; commit(); } }), label);
+  wrap.append(el("div", { class: "h3s-cbar" },
+    check("look", "grade & light", "Color grade, palette, contrast and lighting."),
+    check("camera", "camera", "How the camera moves: locked-off, handheld, pans, tilts."),
+    check("pacing", "pacing", "How often it cuts: long takes or fast cutting."),
+    el("label", { title: "Also send the clip to H3 as a <Video> reference for camera "
+                       + "movement and pacing. Uses one of the three video slots." },
+      el("input", { type: "checkbox", checked: !!st.cite,
+        onchange: (e) => { st.cite = e.target.checked; commit(); } }),
+      "send clip to H3")));
+
+  wrap.append(el("textarea", { value: st.notes || "",
+    placeholder: "Anything else about the style, in your words (optional): e.g. 35mm film "
+               + "grain, anamorphic flares, neon-lit night exteriors",
+    style: { width: "100%", minHeight: "48px", background: "#12151b", color: "#dde2ea",
+             border: "1px solid #2e3440", borderRadius: "6px", padding: "5px 7px",
+             fontSize: "11px", fontFamily: "inherit", resize: "vertical",
+             boxSizing: "border-box", marginTop: "6px" },
+    onchange: (e) => { st.notes = e.target.value; commit(); } }));
+
+  wrap.append(el("button", { class: "h3s-btn primary", style: { marginTop: "6px" },
+    onclick: async () => {
+      status.textContent = "Studying the clip…";
+      try {
+        const d = await h3Post("style/study", { file: st.video.file });
+        st.study = d.study; st.view = { phrases: d.phrases, sheet: d.sheet };
+        commit(); rerender();
+      } catch (err) { status.textContent = err.message; }
+    } }, st.study ? "Re-study clip" : "Study clip"), status);
+
+  const ph = st.view?.phrases;
+  if (!ph) {
     wrap.append(el("div", { class: "h3s-cnote" },
-      "No one marked yet \u2014 click the frame above."));
-  } else if (!r.people.some((p) => p.subject)) {
-    wrap.append(el("div", { class: "h3s-cwarn" },
-      "\u26a0 No Subject assigned to anyone yet, so nothing will be replaced."));
-  } else {
-    wrap.append(el("div", { class: "h3s-cnote" },
-      "Everyone marked gets their own <Subject> tag. Leave the Subject number "
-      + "blank to mark someone who should be left exactly as they are \u2014 they'll "
-      + "be preserved by name instead of being caught by the replacement."));
+      "Not studied yet. It is studied automatically when the workflow runs; study it "
+      + "here to see what was learned."));
+    return wrap;
   }
+  const row = (k, v) => v ? el("div", { style: { fontSize: "10px", margin: "2px 0" } },
+    el("span", { style: { color: "#e0a94c", fontWeight: "700" } }, k + ": "),
+    el("span", { style: { color: "#dde2ea" } }, v)) : null;
+  wrap.append(el("div", { style: { marginTop: "6px" } },
+    row("grade", ph.grade), row("palette", ph.palette), row("light", ph.light),
+    row("camera", ph.camera), row("pacing", ph.pacing)));
+  if (st.view.sheet) {
+    wrap.append(el("img", { src: viewURL(st.view.sheet),
+      style: { maxWidth: "100%", marginTop: "6px", borderRadius: "6px",
+               border: "1px solid #333a45" } }));
+  }
+  wrap.append(el("div", { class: "h3s-cnote" },
+    "The Prompt Writer uses the measurements above plus your notes."));
   return wrap;
 }
 
@@ -1320,38 +1270,29 @@ function comicSection(state, commit, rerender) {
   const wrap = el("div", {});
   const status = el("div", { class: "h3s-cnote" });
 
+  if (!c.page?.file) {
+    wrap.append(el("div", { class: "h3s-cnote" },
+      "Load a comic page to build the shots from it. Loading one turns Comic mode on and "
+      + "replaces the Shot tab: each panel becomes a shot, its balloons are erased from the "
+      + "artwork, and the dialogue is spoken aloud instead of shown as text."),
+      el("div", { class: "h3s-outfitlist" },
+        dropZone({ label: "Comic page", accept: "picture", value: null,
+          onSet: (v) => { c.page = v; c.panels = []; commit(); rerender(); },
+          onRemove: () => {}, onEdit: commit })));
+    return wrap;
+  }
   wrap.append(el("div", { class: "h3s-cbar" },
-    el("label", {},
-      el("input", { type: "checkbox", checked: !!c.enabled,
-        onchange: (e) => {
-          c.enabled = e.target.checked;
-          // Comic and Replace both take over the Shot tab; leaving both on
-          // produced a state neither could build from.
-          if (c.enabled && state.replace) state.replace.enabled = false;
-          commit(); rerender();
-        } }),
-      "comic mode"),
     el("label", { title: "Only affects the order auto-detect suggests. Panels you "
                        + "draw keep the order you draw them in." },
       el("input", { type: "checkbox", checked: !!c.rtl,
         onchange: (e) => { c.rtl = e.target.checked; commit(); } }),
-      "right-to-left (manga)")));
+      "right-to-left (manga)"),
+    el("span", { style: { flex: "1" } }),
+    el("button", { class: "h3s-btn small", title: "Remove the page and its panels, and leave Comic mode.",
+      onclick: () => { c.page = null; c.panels = []; commit(); rerender(); } }, "\u2715 remove page")),
+    status);
 
-  if (!c.enabled) {
-    wrap.append(el("div", { class: "h3s-cnote" },
-      "Turn comic mode on to build shots from a comic page. It replaces the Shot tab: "
-      + "each panel becomes a shot, its balloons are erased from the artwork, and the "
-      + "dialogue is spoken aloud instead of shown as text."));
-    return wrap;
-  }
 
-  wrap.append(el("div", { class: "h3s-outfitlist" },
-    dropZone({ label: "Comic page", accept: "picture", value: c.page,
-      onSet: (v) => { c.page = v; c.panels = []; commit(); rerender(); },
-      onRemove: () => { c.page = null; c.panels = []; commit(); rerender(); },
-      onEdit: commit })), status);
-
-  if (!c.page?.file) return wrap;
 
   wrap.append(el("div", { class: "h3s-cbar" },
     el("button", { class: "h3s-btn primary",
@@ -1499,8 +1440,9 @@ function buildPanel(node) {
         title: "Default for newly added files. Each file has its own resize "
              + "dropdown that overrides this." }, "default resize"), sizeSel,
       el("span", { style: { fontSize: "10px", color: "#8890a0", marginLeft: "8px" },
-        title: "Seconds, sent out of this node's duration output. H3 accepts 5-15s. "
-             + "Comic mode computes this from the estimated speech and overrides it." },
+        title: "Seconds. Sent out of the length output as frames at 24 fps, rounded up "
+             + "onto H3's 17k+5 grid (5 s = 124 frames). Videos you load are resampled to "
+             + "24 fps too. Comic mode computes this from the estimated speech." },
         "duration"),
       durationInput,
       el("span", { style: { fontSize: "10px", color: "#8890a0" } }, "s"),
@@ -1537,7 +1479,9 @@ function buildPanel(node) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object" &&
             ((parsed.subjects || []).length || (parsed.shots || []).length
-             || (parsed.audio?.dialogue || []).length || (parsed.audio?.music || []).length)) {
+             || (parsed.audio?.dialogue || []).length || (parsed.audio?.music || []).length
+             || parsed.style?.video || parsed.replace?.video || parsed.comic?.page
+             || parsed.motion?.image)) {
           return parsed;
         }
       } catch (e) { /* try the next source */ }
@@ -1554,29 +1498,36 @@ function buildPanel(node) {
 
   function renderTabs() {
     tabs.replaceChildren(
-      ...["subjects", "shots", "audio", "comic", "replace"].map((t) => {
-        const on = state.comic?.enabled || state.replace?.enabled;
-        const label = t === "subjects" ? (state.comic?.enabled ? "Subject (off)" : "Subject")
-          : t === "shots" ? (on ? "Shot (off)" : "Shot")
+      ...["subjects", "shots", "audio", "style", "motion", "comic", "replace"].map((t) => {
+        const mode = shotMode(state), off = tabOff(state, t);
+        const modeLabel = (name) => off ? `${name} (off)` : mode === name ? `${name} ●` : name;
+        const label = t === "subjects" ? (mode === "Comic" ? "Subject (off)" : "Subject")
+          : t === "shots" ? (off ? "Shot (off)" : "Shot")
           : t === "audio" ? "Audio"
-          : t === "comic" ? (state.comic?.enabled ? "Comic \u25cf" : "Comic")
-          : (state.replace?.enabled ? "Replace \u25cf" : "Replace");
+          : t === "style" ? (state.style?.video ? "Video Style ●" : "Video Style")
+          : modeLabel(MODE_TAB[t]);
         return el("div", { class: "h3s-tab" + (t === tab ? " active" : ""),
-          style: (t === "shots" && on) ? { opacity: ".45" } : {},
-          title: (t === "shots" && on)
-            ? "Comic or replace mode builds the shots instead; this tab is inactive."
-            : "",
+          style: off ? { opacity: ".45" } : {},
+          title: off ? `${mode} mode builds the shots instead; this tab is inactive.` : "",
           onclick: () => { tab = t; renderTabs(); renderBody(); } }, label);
       }));
   }
 
   function renderBody() {
     body.replaceChildren();
+    if (tabOff(state, tab)) {
+      const mode = shotMode(state);
+      body.append(el("div", { class: "h3s-empty" },
+        `${mode} mode is on — it builds the shots itself, so this tab is off. `
+        + (mode === "Motion" ? "Remove the photo in the Motion tab to use it."
+                             : `Remove the ${mode === "Comic" ? "page" : "guide video"} in the ${mode} tab to use it.`)));
+      return;
+    }
     if (tab === "subjects") {
-      if (state.comic?.enabled) {
+      if (shotMode(state) === "Comic") {
         body.append(el("div", { class: "h3s-empty" },
           "Comic mode is on \u2014 its cast is defined in the Comic tab, where each "
-          + "character also gets the panels they appear in. Turn comic mode off to "
+          + "character also gets the panels they appear in. Remove the page there to "
           + "use this tab."));
         return;
       }
@@ -1589,16 +1540,14 @@ function buildPanel(node) {
       } }, "+ Add Subject"));
     } else if (tab === "comic") {
       body.append(comicSection(state, commit, () => { renderTabs(); renderBody(); }));
+    } else if (tab === "motion") {
+      body.append(motionSection(state, commit, () => { renderTabs(); renderBody(); },
+                                { el, dropZone, viewURL }));
+    } else if (tab === "style") {
+      body.append(styleSection(state, commit, () => { renderTabs(); renderBody(); }));
     } else if (tab === "replace") {
       body.append(replaceSection(state, commit, () => { renderTabs(); renderBody(); }));
     } else if (tab === "shots") {
-      if (state.comic?.enabled || state.replace?.enabled) {
-        const which = state.comic?.enabled ? "Comic" : "Replace";
-        body.append(el("div", { class: "h3s-empty" },
-          `${which} mode is on \u2014 the shots are built there instead. Turn it off `
-          + `in the ${which} tab to use this tab.`));
-        return;
-      }
       if (!state.shots.length) body.append(el("div", { class: "h3s-empty" }, "No shots yet."));
       // Storyboard spans shots, so it sits above them rather than inside one.
       body.append(el("div", { class: "h3s-row" },

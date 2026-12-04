@@ -10,17 +10,16 @@ this is a from-scratch, minimal implementation covering only what the
 auto-prompt pipeline needs (it does not need the drag-and-drop UI, presets,
 or the prompt library).
 
-Video/audio decoding tries PyAV first, then falls back to invoking ffmpeg
-as a subprocess so the pack works even without the `av` package installed.
+Video/audio decoding uses PyAV, and falls back to invoking ffmpeg as a
+subprocess only when the `av` package isn't installed.
 """
 
 from __future__ import annotations
 
-import io
 import os
 import subprocess
 import tempfile
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import torch
@@ -31,6 +30,11 @@ try:
     _HAS_AV = True
 except Exception:
     _HAS_AV = False
+
+
+FPS = 24  # MiniMax H3's only frame rate
+MAX_REF_FRAMES = 362  # 15 s: the longest reference video H3 takes
+AUDIO_RATE = 32000  # H3's audio VAE rate: a reference decoded lower loses the top of the voice
 
 
 def _ffmpeg_available() -> bool:
@@ -56,88 +60,72 @@ def load_image(path: str) -> torch.Tensor:
     return pil_to_image_tensor(Image.open(path))
 
 
-def image_tensor_to_pil(t: torch.Tensor) -> Image.Image:
-    """Accepts a [1,H,W,3] or [H,W,3] float tensor in 0..1."""
-    if t.dim() == 4:
-        t = t[0]
-    arr = (t.clamp(0, 1).cpu().numpy() * 255.0).astype(np.uint8)
-    return Image.fromarray(arr)
-
-
 # --------------------------------------------------------------------------
 # Video frames
 # --------------------------------------------------------------------------
 
-def _decode_frames_av(path: str, max_frames: int) -> Tuple[List[Image.Image], float]:
-    container = av.open(path)
-    stream = container.streams.video[0]
-    duration = float(stream.duration * stream.time_base) if stream.duration else 0.0
-    frames = []
-    for frame in container.decode(stream):
-        frames.append(frame.to_image())
-    container.close()
-    if not frames:
-        return [], duration
-    if len(frames) > max_frames:
-        idxs = np.linspace(0, len(frames) - 1, max_frames).round().astype(int)
-        frames = [frames[i] for i in idxs]
-    return frames, duration
+def _fit_short_edge(width: int, height: int, short_edge: int) -> Tuple[int, int]:
+    """Size with the short edge at most `short_edge`, never enlarged, even sides."""
+    k = min(1.0, short_edge / min(width, height))
+    return max(2, round(width * k / 2) * 2), max(2, round(height * k / 2) * 2)
 
 
-def _decode_frames_ffmpeg(path: str, max_frames: int) -> Tuple[List[Image.Image], float]:
-    dur = _ffprobe_duration(path)
-    fps = max_frames / dur if dur > 0 else 1.0
-    with tempfile.TemporaryDirectory() as td:
-        pattern = os.path.join(td, "f_%04d.png")
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", path, "-vf", f"fps={fps:.4f}", pattern],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
-        )
-        files = sorted(f for f in os.listdir(td) if f.endswith(".png"))[:max_frames]
-        frames = [Image.open(os.path.join(td, f)).copy() for f in files]
-    return frames, dur
+def load_video_24fps(path: str, start: float = 0.0, end: Optional[float] = None,
+                     short_edge: int = 768, max_frames: int = MAX_REF_FRAMES) -> torch.Tensor:
+    """Every frame H3 would see, resampled onto its fixed 24 fps clock: frame k is
+    whatever the source shows at start + k/24 s. Returns IMAGE [N,H,W,3].
 
-
-def _ffprobe_duration(path: str) -> float:
-    try:
-        out = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "default=noprint_wrappers=1:nokey=1", path],
-            capture_output=True, text=True, check=True,
-        )
-        return float(out.stdout.strip())
-    except Exception:
-        return 0.0
-
-
-def load_video_frames(path: str, max_frames: int = 6) -> torch.Tensor:
-    """Returns a stacked IMAGE tensor [N,H,W,3] of up to max_frames evenly
-    sampled frames -- enough context for a small VLM without decoding the
-    whole clip into VRAM."""
+    Frames are shrunk to H3's own working size as they are decoded and the clip
+    stops at H3's 15 s reference limit, because an IMAGE batch is uncompressed:
+    ten seconds of 1080p would otherwise be 6 GB of RAM before H3 even starts."""
     if _HAS_AV:
-        frames, _ = _decode_frames_av(path, max_frames)
+        container = av.open(path)
+        stream = container.streams.video[0]
+        step = float(1 / stream.average_rate) if stream.average_rate else 1 / FPS
+        size = _fit_short_edge(stream.codec_context.width, stream.codec_context.height, short_edge)
+        rgb = lambda fr: fr.to_ndarray(width=size[0], height=size[1], format="rgb24")
+        out, shown, shown_rgb, t = [], None, None, start
+        tick = lambda: start + len(out) / FPS
+        more = lambda: len(out) < max_frames and (end is None or tick() < end)
+        for frame in container.decode(stream):
+            t = float(frame.pts * stream.time_base) if frame.pts is not None else tick()
+            # The previous frame stays on screen until this one starts.
+            while shown is not None and tick() < t and more():
+                if shown_rgb is None:
+                    shown_rgb = rgb(shown)
+                out.append(shown_rgb)
+            if not more():
+                break
+            shown, shown_rgb = frame, None
+        stop = end if end is not None else t + step
+        while shown is not None and tick() < stop and more():
+            if shown_rgb is None:
+                shown_rgb = rgb(shown)
+            out.append(shown_rgb)
+        container.close()
     elif _ffmpeg_available():
-        frames, _ = _decode_frames_ffmpeg(path, max_frames)
+        with tempfile.TemporaryDirectory() as td:
+            span = ["-t", f"{end - start:.3f}"] if end is not None else []
+            scale = f"scale='if(lt(iw,ih),min(iw,{short_edge}),-2)':'if(lt(iw,ih),-2,min(ih,{short_edge}))'"
+            cmd = (["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", path] + span
+                   + ["-vf", f"fps={FPS},{scale}", "-frames:v", str(max_frames),
+                      os.path.join(td, "f_%05d.png")])
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            out = [np.asarray(Image.open(os.path.join(td, f)).convert("RGB"))
+                   for f in sorted(os.listdir(td)) if f.endswith(".png")]
     else:
-        raise RuntimeError(
-            "Neither PyAV nor ffmpeg is available; install one to read video "
-            "references (`pip install av` is usually the quickest route)."
-        )
-    tensors = [pil_to_image_tensor(f)[0] for f in frames]
-    return torch.stack(tensors, dim=0)
-
-
-def video_duration(path: str) -> float:
-    if _HAS_AV:
-        try:
-            container = av.open(path)
-            stream = container.streams.video[0]
-            d = float(stream.duration * stream.time_base) if stream.duration else 0.0
-            container.close()
-            return d
-        except Exception:
-            pass
-    return _ffprobe_duration(path)
+        raise RuntimeError("Neither PyAV nor ffmpeg is available; install one to read video "
+                           "references (`pip install av` is usually the quickest route).")
+    if not out:
+        raise RuntimeError(f"no frames could be read from {path}")
+    if len(out) >= max_frames:
+        print(f"[H3 AutoPrompt] {os.path.basename(path)}: kept the first {max_frames} frames "
+              f"({max_frames / FPS:.0f} s, H3's reference limit); trim the clip to pick another part.")
+    frames = torch.empty((len(out),) + out[0].shape, dtype=torch.float32)
+    for i, f in enumerate(out):          # one frame at a time: no second full-size copy
+        frames[i] = torch.from_numpy(f)
+        out[i] = None
+    return frames.div_(255.0)
 
 
 # --------------------------------------------------------------------------
@@ -145,7 +133,7 @@ def video_duration(path: str) -> float:
 # tensor at `sample_rate`, "sample_rate": int})
 # --------------------------------------------------------------------------
 
-def _decode_audio_ffmpeg(path: str, sample_rate: int = 16000) -> Tuple[torch.Tensor, int]:
+def _decode_audio_ffmpeg(path: str, sample_rate: int = AUDIO_RATE) -> Tuple[torch.Tensor, int]:
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         out_path = tmp.name
     try:
@@ -168,50 +156,29 @@ def _decode_audio_ffmpeg(path: str, sample_rate: int = 16000) -> Tuple[torch.Ten
             pass
 
 
-def load_audio(path: str, sample_rate: int = 16000) -> dict:
-    wav, sr = _decode_audio_ffmpeg(path, sample_rate)
+def _decode_audio_av(path: str, sample_rate: int = AUDIO_RATE) -> Tuple[torch.Tensor, int]:
+    container = av.open(path)
+    if not container.streams.audio:
+        container.close()
+        raise RuntimeError(f"{os.path.basename(path)} has no audio track")
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+    chunks = []
+    for frame in container.decode(container.streams.audio[0]):
+        chunks += [f.to_ndarray().reshape(-1) for f in resampler.resample(frame)]
+    chunks += [f.to_ndarray().reshape(-1) for f in resampler.resample(None)]
+    container.close()
+    arr = np.concatenate(chunks).astype(np.float32) / 32768.0 if chunks else np.zeros(1, np.float32)
+    return torch.from_numpy(arr)[None, None, :], sample_rate
+
+
+def load_audio(path: str, sample_rate: int = AUDIO_RATE) -> dict:
+    wav, sr = (_decode_audio_av if _HAS_AV else _decode_audio_ffmpeg)(path, sample_rate)
     return {"waveform": wav, "sample_rate": sr}
 
 
-def extract_audio(video_path: str, sample_rate: int = 16000) -> dict:
+def extract_audio(video_path: str, sample_rate: int = AUDIO_RATE) -> dict:
     """Split the audio track off a video file -- used for a video's paired
     or standalone soundtrack reference."""
     return load_audio(video_path, sample_rate)
 
 
-def audio_to_wav_bytes(audio: dict) -> bytes:
-    """AUDIO dict -> in-memory 16-bit mono WAV bytes, for handing to Whisper."""
-    import wave
-    wav = audio["waveform"]
-    if wav.dim() == 3:
-        wav = wav[0, 0]
-    elif wav.dim() == 2:
-        wav = wav[0]
-    arr = (wav.clamp(-1, 1).cpu().numpy() * 32767.0).astype(np.int16)
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(int(audio["sample_rate"]))
-        wf.writeframes(arr.tobytes())
-    return buf.getvalue()
-
-
-def has_audio_stream(path: str) -> bool:
-    if _HAS_AV:
-        try:
-            container = av.open(path)
-            has = len(container.streams.audio) > 0
-            container.close()
-            return has
-        except Exception:
-            return False
-    try:
-        out = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
-             "stream=index", "-of", "csv=p=0", path],
-            capture_output=True, text=True, check=True,
-        )
-        return bool(out.stdout.strip())
-    except Exception:
-        return False

@@ -349,72 +349,6 @@ def ocr_panel(panel_img, panel: "Panel") -> int:
     return filled
 
 
-def detect_people(image_path: str, frame_index: int = 0) -> List[dict]:
-    """Finds the people in a video's frame, so a replacement can be pointed at a
-    specific one.
-
-Best-effort only. Uses OpenCV's bundled frontal-face Haar cascade, which
-    works on photographed head-and-shoulders framing but NOT on drawn or anime
-    faces (verified: zero detections on an anime character sheet). It is a hint
-    to save the user some clicking, never a requirement -- an empty result is
-    normal and the caller should let the user mark the person instead.
-
-    Returns boxes left to right, each with a plain-language position so a person
-    can be identified in words as well as coordinates.
-    """
-    _require_cv2()
-    if image_path.lower().endswith((".mp4", ".webm", ".mov", ".mkv", ".avi")):
-        cap = cv2.VideoCapture(image_path)
-        if frame_index:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-        ok, frame = cap.read()
-        cap.release()
-        if not ok:
-            return []
-    else:
-        frame = cv2.imread(image_path)
-    if frame is None:
-        return []
-
-    h, w = frame.shape[:2]
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    boxes = []
-
-    try:
-        cascade = cv2.CascadeClassifier(
-            cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-        faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5,
-                                          minSize=(int(w * 0.04), int(h * 0.04)))
-        for (fx, fy, fw, fh) in faces:
-            # Expand the face box into a rough head-and-torso region, which is
-            # what someone is actually pointing at when they say "this person".
-            bx = max(0, int(fx - fw * 0.6))
-            by = max(0, int(fy - fh * 0.4))
-            bw = min(w - bx, int(fw * 2.2))
-            bh = min(h - by, int(fh * 4.0))
-            boxes.append((bx, by, bw, bh, "face"))
-    except Exception:
-        pass
-
-    # NOTE: OpenCV's HOG people detector was tried here as a fallback and
-    # SEGFAULTED on a real image -- a native crash Python cannot catch, which
-    # would take ComfyUI down with it. It is deliberately not used. Face
-    # detection is best-effort only; when it finds nothing the caller falls back
-    # to the user pointing at the person, which is reliable and needs no model.
-
-    boxes = _dedupe_nested([(b[0], b[1], b[2], b[3]) for b in boxes])
-    boxes.sort(key=lambda b: b[0])       # left to right, as people describe them
-    out = []
-    for i, (x, y, bw, bh) in enumerate(boxes, start=1):
-        cx = (x + bw / 2.0) / max(1, w)
-        where = "on the left" if cx < 0.38 else ("on the right" if cx > 0.62
-                                                  else "in the centre")
-        out.append({"index": i, "x": x, "y": y, "w": bw, "h": bh,
-                     "where": where,
-                     "label": f"person {i} ({where})"})
-    return out
-
-
 # Common Windows install locations. ComfyUI's embedded Python often does NOT
 # inherit the user's PATH, so "tesseract is on my PATH" and "pytesseract can find
 # tesseract" are different claims -- pytesseract shells out and gets a
@@ -451,71 +385,6 @@ def _locate_tesseract() -> Optional[str]:
     return found
 
 
-def estimate_style(image_path: str) -> dict:
-    """Decides photographic vs drawn from pixel statistics, no model involved.
-
-    Cel/anime art and photographs differ in ways that are trivially measurable
-    and that a small VLM gets wrong surprisingly often:
-      * flat fills -- drawn art has large areas of a single exact colour, while a
-        photo has sensor noise everywhere, so local standard deviation in the
-        smoothest regions is near zero for art and clearly non-zero for a photo;
-      * palette size -- drawn art quantises to far fewer distinct colours;
-      * edges -- line art produces a small number of very strong gradients,
-        photography produces many weak ones.
-
-    Returns the verdict plus the measurements, so a caller can show its working
-    rather than asserting an answer.
-    """
-    _require_cv2()
-    img = cv2.imread(image_path)
-    if img is None:
-        return {"style": None, "reason": "unreadable"}
-    # Work at a consistent scale so the thresholds mean the same thing for a
-    # thumbnail and a 4K still.
-    h, w = img.shape[:2]
-    scale = 512.0 / max(h, w)
-    if scale < 1.0:
-        img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))),
-                          interpolation=cv2.INTER_AREA)
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-
-    # Local variation: mean of the lowest decile of 5x5 standard deviations.
-    blur = cv2.blur(gray.astype("float32"), (5, 5))
-    sq = cv2.blur((gray.astype("float32") ** 2), (5, 5))
-    local_sd = np.sqrt(np.maximum(sq - blur * blur, 0))
-    flat_sd = float(np.percentile(local_sd, 10))
-
-    # Palette: distinct colours after a light quantisation. //24 was far too
-    # coarse -- it caps at 1331 buckets, so every image scored as "few colours"
-    # and the test was meaningless. //4 gives 64^3 buckets, enough to separate a
-    # flat cel fill from a photograph's continuous tone.
-    q = (img // 4).astype("uint8")
-    palette = int(len(np.unique(q.reshape(-1, 3), axis=0)))
-
-    edges = cv2.Canny(gray, 80, 200)
-    edge_frac = float((edges > 0).mean())
-
-    # Drawn art: flat fills, small palette. Photo: noise everywhere, big palette.
-    # Only flat_sd survived testing. Palette size and edge density both misfire:
-    # a smooth-gradient photograph has almost no hard edges and a modest palette,
-    # so they voted "drawn" for an obvious photo. Sensor noise is the one thing
-    # cameras always add and flat cel fills never have.
-    #
-    # Reported with a CONFIDENCE rather than as a verdict, because it is only
-    # decisive at the extremes: heavily denoised, graded or CG-rendered footage
-    # sits in the middle and genuinely can't be called from pixel statistics.
-    if flat_sd < 0.5:
-        style, confidence = "2D-animated", "high"
-    elif flat_sd > 3.0:
-        style, confidence = "Live-action, cinematic", "high"
-    elif flat_sd < 1.5:
-        style, confidence = "2D-animated", "low"
-    else:
-        style, confidence = "Live-action, cinematic", "low"
-    return {"style": style, "confidence": confidence, "flat_sd": round(flat_sd, 2),
-             "palette": palette, "edge_frac": round(edge_frac, 4)}
-
-
 def tesseract_status() -> dict:
     """Why OCR is or isn't usable, in enough detail to act on. A bare False sent
     people hunting for a PATH problem when the real cause was usually that the
@@ -539,10 +408,6 @@ def tesseract_status() -> dict:
         return {"ok": False, "path": path,
                 "reason": f"found tesseract at {path} but running it failed: {exc}"}
     return {"ok": True, "path": path, "version": version}
-
-
-def tesseract_available() -> bool:
-    return bool(tesseract_status().get("ok"))
 
 
 def clean_panel(panel_img, bubbles: List[Bubble], dilate: int = 6):
